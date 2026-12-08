@@ -1,6 +1,7 @@
 """记录编码选型。
 
 按样本量决定分桶粒度，再用一张稠密小表给出配置编号。
+粒度上限由序列化体积预算反推，预算内用留出法挑最合数据的分桶。
 """
 
 from __future__ import annotations
@@ -9,21 +10,13 @@ import struct
 
 N_ACTIONS = 6
 _D = 2
-_SIDE_CAP = 24
 _MAGIC = b"SC11"
 _RANGE = struct.Struct("<" + "d" * (2 * _D))
 
-
-def _plan(count):
-    target = 3 * count
-    if target < 8:
-        target = 8
-    side = int(round(target ** (1.0 / _D)))
-    if side < 2:
-        side = 2
-    if side > _SIDE_CAP:
-        side = _SIDE_CAP
-    return side
+_SIZE_MAX = 176
+_HEAD = 6 + 16 * _D
+# 预算内能放下的最大边长：side ** _D <= _SIZE_MAX - _HEAD
+_SIDE_CAP = int((_SIZE_MAX - _HEAD) ** (1.0 / _D))
 
 
 def _cell(value, low, high, side):
@@ -45,17 +38,7 @@ def _coords(key, side):
     return tuple(reversed(cells))
 
 
-def fit(samples):
-    rows = []
-    for sample in samples:
-        rows.append(([float(x) for x in sample["f"]][:_D], int(sample["a"])))
-    if rows:
-        low = [min(row[0][j] for row in rows) for j in range(_D)]
-        high = [max(row[0][j] for row in rows) for j in range(_D)]
-    else:
-        low = [0.0] * _D
-        high = [1.0] * _D
-    side = _plan(len(rows))
+def _build_table(rows, low, high, side):
     cells = side ** _D
     tally = {}
     overall = {}
@@ -83,6 +66,51 @@ def fit(samples):
             table[key] = table[
                 min(filled, key=lambda other: (sum(abs(mine[j] - spots[other][j]) for j in range(_D)), other))
             ]
+    return table, default
+
+
+def _lookup(table, feats, low, high, side):
+    key = 0
+    for j in range(_D):
+        key = key * side + _cell(feats[j], low[j], high[j], side)
+    return table[key]
+
+
+def _pick_side(rows, low, high):
+    """在体积预算允许的边长里挑粒度。
+
+    样本少时留出集太小、评估不可靠，按样本量外推；样本够时用确定性
+    留出法挑命中率最高的边长，同分取更粗的粒度（更省字节、更稳）。
+    """
+    n = len(rows)
+    if n < 100:
+        return max(2, min(_SIDE_CAP, int(round((3 * max(n, 1)) ** (1.0 / _D))) or 2))
+    train = [row for i, row in enumerate(rows) if i % 5 != 0]
+    holdout = [row for i, row in enumerate(rows) if i % 5 == 0]
+    best_side, best_hits = 2, -1
+    for side in range(2, _SIDE_CAP + 1):
+        table, _ = _build_table(train, low, high, side)
+        hits = sum(
+            1 for feats, action in holdout
+            if _lookup(table, feats, low, high, side) == action
+        )
+        if hits > best_hits:
+            best_hits, best_side = hits, side
+    return best_side
+
+
+def fit(samples):
+    rows = []
+    for sample in samples:
+        rows.append(([float(x) for x in sample["f"]][:_D], int(sample["a"])))
+    if rows:
+        low = [min(row[0][j] for row in rows) for j in range(_D)]
+        high = [max(row[0][j] for row in rows) for j in range(_D)]
+    else:
+        low = [0.0] * _D
+        high = [1.0] * _D
+    side = _pick_side(rows, low, high)
+    table, default = _build_table(rows, low, high, side)
     return {"low": low, "high": high, "side": side, "table": table, "default": default}
 
 
@@ -94,10 +122,7 @@ def score(model, queries):
     out = []
     for query in queries:
         feats = [float(x) for x in query["f"]]
-        key = 0
-        for j in range(_D):
-            key = key * side + _cell(feats[j], low[j], high[j], side)
-        out.append(int(table[key]))
+        out.append(int(_lookup(table, feats, low, high, side)))
     return out
 
 
